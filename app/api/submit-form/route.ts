@@ -10,6 +10,7 @@
  */
 import { NextResponse } from "next/server"
 import { sendEmail } from "@/lib/email"
+import { sendToHookHub } from "@/lib/hookhub"
 
 const WP_URL = process.env.CMS_URL || "https://cms.callemily.eu"
 const WP_AUTH = Buffer.from(process.env.CMS_AUTH || "").toString("base64")
@@ -190,7 +191,15 @@ export async function POST(request: Request) {
       submitToFluentForms({ name, phone, email: email || "", company: companyName }),
       addToFluentCRM(data),
       sendTelegram(data),
-      sendEmailNotification(data),
+      // Owner email goes hub-first: HookHub retries it, keeps a per-attempt
+      // audit log, and sends from this site's own domain via the same CF
+      // Email token. The direct send below runs only when the hub itself
+      // did not accept the lead — never less reliable than before.
+      (async () => {
+        if (await sendToHookHub("lead", data, `${phone || email}`)) return
+        console.warn("[hookhub] lead not accepted — falling back to direct email")
+        await sendEmailNotification(data)
+      })(),
       email ? sendAutoReply({ name, email }) : Promise.resolve(),
     ])
 
