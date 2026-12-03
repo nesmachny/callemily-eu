@@ -5,8 +5,14 @@
  *  1. FluentForms  — save submission to WP form on cms.callemily.eu (form ID 1)
  *  2. FluentCRM    — create/update subscriber (tagged "callemily-eu")
  *  3. Telegram     — instant notification to EU sales chat
- *  4. Email notify — lead details to hello@callemily.eu (Cloudflare Email Sending)
- *  5. Auto-reply   — branded HTML email to customer (if email provided)
+ *  4. Team notify  — HookHub first; if the hub did not take the lead, a
+ *                    direct email to hello@callemily.eu (Cloudflare Email Sending)
+ *  5. Auto-reply   — branded HTML email to customer (if email provided),
+ *                    only after step 4 succeeded
+ *
+ * Step 4 decides the answer: if neither HookHub nor the direct email took the
+ * lead the visitor gets a 502 and an error with the contact address, never
+ * "submitted".
  */
 import { NextResponse } from "next/server"
 import { sendEmail } from "@/lib/email"
@@ -72,7 +78,8 @@ async function sendTelegram(data: { name: string; phone: string; email?: string;
   }).catch(() => {})
 }
 
-async function sendEmailNotification(data: { name: string; phone: string; email?: string; company?: string }) {
+/** Direct email to the team. Returns whether at least one inbox accepted it. */
+async function sendEmailNotification(data: { name: string; phone: string; email?: string; company?: string }): Promise<boolean> {
   const date = new Date().toLocaleString("en-GB", { timeZone: "Europe/Lisbon" })
   const subject = `New lead from callemily.eu — ${data.name}`
 
@@ -90,9 +97,14 @@ async function sendEmailNotification(data: { name: string; phone: string; email?
   <p style="font-size:12px;color:#999;">Submitted via the form at callemily.eu.</p>
 </div>`
 
-  await Promise.all(NOTIFY_EMAILS.map(to =>
+  const results = await Promise.all(NOTIFY_EMAILS.map(to =>
     sendEmail({ from: EMAIL_FROM, to, subject, html })
   ))
+  const accepted = results.filter(r => r.ok).length
+  if (accepted < results.length) {
+    console.error(`[lead] callemily.eu/lead: direct team email accepted for ${accepted} of ${results.length} recipients`)
+  }
+  return accepted > 0
 }
 
 async function sendAutoReply(data: { name: string; email: string }) {
@@ -187,6 +199,7 @@ export async function POST(request: Request) {
     const companyName = restaurant || company || ""
     const data = { name, phone, email, company: companyName, source: source || "" }
 
+    let delivered = false
     await Promise.all([
       submitToFluentForms({ name, phone, email: email || "", company: companyName }),
       addToFluentCRM(data),
@@ -196,12 +209,25 @@ export async function POST(request: Request) {
       // Email token. The direct send below runs only when the hub itself
       // did not accept the lead — never less reliable than before.
       (async () => {
-        if (await sendToHookHub("lead", data, `${phone || email}`)) return
-        console.warn("[hookhub] lead not accepted — falling back to direct email")
-        await sendEmailNotification(data)
+        delivered = await sendToHookHub("lead", data, `${phone || email}`)
+        if (!delivered) {
+          console.warn("[hookhub] lead not accepted — falling back to direct email")
+          delivered = await sendEmailNotification(data)
+        }
+        // "We've received your request" is only true once somebody has it.
+        if (delivered && email) await sendAutoReply({ name, email })
       })(),
-      email ? sendAutoReply({ name, email }) : Promise.resolve(),
     ])
+
+    if (!delivered) {
+      // Neither HookHub nor the direct email took the lead. Both forms show
+      // this message and stay filled.
+      console.error("[lead] callemily.eu/lead: NOT DELIVERED — neither HookHub nor the direct email took the lead")
+      return NextResponse.json(
+        { success: false, message: "We could not send your request. Please email us at hello@callemily.eu" },
+        { status: 502 },
+      )
+    }
 
     return NextResponse.json({ success: true, message: "Your request has been submitted successfully" })
   } catch (error) {
