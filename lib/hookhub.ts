@@ -7,6 +7,11 @@
  * cloudflare_email destination sends from this site's own domain with the
  * same CF Email token); the route's direct send stays as the fallback.
  * FluentForms/CRM, Telegram and the visitor auto-reply are untouched.
+ *
+ * Returns false — never throws — when the hub did not take the lead, and says
+ * why in the log (site/form only, never the lead's data). A missing
+ * HOOKHUB_INGEST_KEY is logged on every call: a silent no-op here means every
+ * lead quietly depends on the fallback alone.
  */
 const HOOKHUB_URL = process.env.HOOKHUB_URL || "http://127.0.0.1:3005"
 const HOOKHUB_INGEST_KEY = process.env.HOOKHUB_INGEST_KEY
@@ -18,7 +23,10 @@ export async function sendToHookHub(
   fields: Record<string, unknown>,
   dedupSeed: string,
 ): Promise<boolean> {
-  if (!HOOKHUB_INGEST_KEY) return false
+  if (!HOOKHUB_INGEST_KEY) {
+    console.error(`[hookhub] HOOKHUB_INGEST_KEY is not set — ${HOOKHUB_SITE}/${form}: lead NOT sent to HookHub`)
+    return false
+  }
   const data = Object.fromEntries(
     Object.entries(fields).filter(([, v]) => v !== undefined && v !== null && v !== ""),
   )
@@ -34,10 +42,10 @@ export async function sendToHookHub(
       body: JSON.stringify({ site: HOOKHUB_SITE, form, data }),
       signal: AbortSignal.timeout(5000),
     })
-    if (!res.ok) console.error(`[hookhub] lead rejected: ${res.status}`)
+    if (!res.ok) console.error(`[hookhub] ${HOOKHUB_SITE}/${form}: lead rejected: ${res.status}`)
     return res.ok
   } catch (err) {
-    console.error("[hookhub] unreachable:", err)
+    console.error(`[hookhub] ${HOOKHUB_SITE}/${form}: unreachable:`, err)
     return false
   }
 }
